@@ -2,7 +2,7 @@
 set -e
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VERSION="1.3.1"
+VERSION="1.5.0"
 APP_NAME="WeChatShot"
 APP_BUNDLE="$PROJECT_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
@@ -11,7 +11,7 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 DIST_DIR="$PROJECT_DIR/dist"
 
 echo "🔨 [1/6] 正在清理并创建应用包目录结构..."
-rm -rf "$APP_BUNDLE" "$DIST_DIR"
+rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$DIST_DIR"
 
 cp "$PROJECT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
@@ -63,6 +63,8 @@ rm -rf "$ICONSET_DIR"
 SDK_PATH="$(xcrun --show-sdk-path --sdk macosx)"
 SOURCES=(
     "$PROJECT_DIR/Sources/Models.swift"
+    "$PROJECT_DIR/Sources/ScrollStitcher.swift"
+    "$PROJECT_DIR/Sources/ScrollCapture.swift"
     "$PROJECT_DIR/Sources/AppSettings.swift"
     "$PROJECT_DIR/Sources/ScreenCaptureManager.swift"
     "$PROJECT_DIR/Sources/HotKeyManager.swift"
@@ -114,10 +116,11 @@ ln -s /Applications "$DMG_STAGING/Applications"
 hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGING" -ov -format UDZO "$DMG_PATH" >/dev/null
 rm -rf "$DMG_STAGING"
 
-echo "🚀 [6/6] 正在同步安装到 /Applications/$APP_NAME.app..."
-if [ -w "/Applications" ]; then
-    rm -rf "/Applications/$APP_NAME.app"
-    cp -R "$APP_BUNDLE" "/Applications/$APP_NAME.app"
+if [[ "${SKIP_INSTALL:-0}" != 1 && -w /Applications ]]; then
+    echo "🚀 [6/6] 正在同步安装到 /Applications/$APP_NAME.app..."
+    ditto "$APP_BUNDLE" "/Applications/$APP_NAME.app"
+else
+    echo "[6/6] 仅构建，不安装"
 fi
 
 echo "✅ 构建完成！"

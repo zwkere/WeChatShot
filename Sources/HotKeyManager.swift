@@ -96,20 +96,36 @@ final class HotKeyManager {
         }
     }
 
+    var isRegistered: Bool { hotKeyRef != nil }
+
     func setPreset(_ preset: ShortcutPreset) {
+        if preset == currentPreset && isRegistered { return }
+        guard installHandler(), replaceHotKey(with: preset) else {
+            showRegistrationError(preset)
+            return
+        }
         currentPreset = preset
         UserDefaults.standard.set(preset.rawValue, forKey: userDefaultsKey)
-        registerCurrentHotKey()
         onPresetChanged?(preset)
     }
 
-    func registerDefaultHotKeys() {
-        registerCurrentHotKey()
+    private func showRegistrationError(_ preset: ShortcutPreset) {
+        let alert = NSAlert()
+        alert.messageText = "无法使用快捷键 \(preset.shortLabel)"
+        alert.informativeText = isRegistered
+            ? "该组合键可能已被占用，仍可使用 \(currentPreset.shortLabel) 截图。"
+            : "请从菜单栏选择其他快捷键，也可点击「开始截图」。"
+        alert.runModal()
     }
 
-    func registerCurrentHotKey() {
-        unregisterAll()
+    func registerDefaultHotKeys() {
+        if !installHandler() || !replaceHotKey(with: currentPreset) {
+            showRegistrationError(currentPreset)
+        }
+    }
 
+    private func installHandler() -> Bool {
+        if eventHandlerRef != nil { return true }
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
@@ -135,24 +151,29 @@ final class HotKeyManager {
             return noErr
         }
 
-        InstallEventHandler(
+        return InstallEventHandler(
             GetApplicationEventTarget(),
             callback,
             1,
             &eventType,
             nil,
             &eventHandlerRef
-        )
+        ) == noErr
+    }
 
-        let hotKeyID = EventHotKeyID(signature: OSType(0x57435354), id: 1)
-        RegisterEventHotKey(
-            currentPreset.carbonKeyCode,
-            currentPreset.carbonModifiers,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &hotKeyRef
-        )
+    // 注册成功后再释放原组合键，避免冲突时失去可用快捷键。
+    private func replaceHotKey(with preset: ShortcutPreset) -> Bool {
+        let hotKeyID = EventHotKeyID(signature: OSType(0x57435354), id: preset.carbonKeyCode + preset.carbonModifiers)
+        var replacement: EventHotKeyRef?
+        let status = RegisterEventHotKey(preset.carbonKeyCode, preset.carbonModifiers,
+                                         hotKeyID, GetApplicationEventTarget(), 0, &replacement)
+        guard status == noErr, let replacement else { return false }
+        if let old = hotKeyRef, UnregisterEventHotKey(old) != noErr {
+            UnregisterEventHotKey(replacement)
+            return false
+        }
+        hotKeyRef = replacement
+        return true
     }
 
     func unregisterAll() {
@@ -184,13 +205,10 @@ final class LaunchAtLoginManager {
         return FileManager.default.fileExists(atPath: launchAgentURL.path)
     }
 
-    /// Ensures Launch at Login is enabled by default on first run and keeps the plist up-to-date with `--autostart`
+    /// 首次启动设置登录项，此后的启动不重写用户配置。
     func setupOnLaunch() {
         if !UserDefaults.standard.bool(forKey: initDefaultsKey) {
             UserDefaults.standard.set(true, forKey: initDefaultsKey)
-            setEnabled(true)
-        } else if isEnabled {
-            // Refresh plist so it always includes --autostart
             setEnabled(true)
         }
     }

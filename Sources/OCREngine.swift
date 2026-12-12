@@ -1,6 +1,25 @@
 import Cocoa
 import Vision
 
+struct OCRLine {
+    let text: String
+    // Vision coordinates are normalized with a bottom-left origin.
+    let rect: CGRect
+
+    static func readingOrder(_ lines: [OCRLine]) -> [OCRLine] {
+        var rows = [[OCRLine]]()
+        for line in lines.sorted(by: { $0.rect.midY > $1.rect.midY }) {
+            if let first = rows.last?.first,
+               abs(first.rect.midY - line.rect.midY) < min(first.rect.height, line.rect.height) * 0.5 {
+                rows[rows.count - 1].append(line)
+            } else {
+                rows.append([line])
+            }
+        }
+        return rows.flatMap { $0.sorted { $0.rect.minX < $1.rect.minX } }
+    }
+}
+
 // MARK: - Shared Offline OCR Engine (Vision)
 /// 从截图中识别文字的共享引擎，OCR 结果窗口与截图翻译共用。
 enum OCREngine {
@@ -13,29 +32,21 @@ enum OCREngine {
         return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
     }
 
-    /// 后台线程执行离线文字识别，完成后回调（回调仍在后台线程，UI 更新请自行切主线程）。
-    /// 成功返回按行拼接的全文，未识别到任何文字时返回空字符串。
-    static func recognizeText(in cgImage: CGImage, completion: @escaping (Result<String, Error>) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let request = VNRecognizeTextRequest { req, err in
-                if let err = err {
-                    completion(.failure(err))
-                    return
-                }
-                let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
-                let lines: [String] = observations.compactMap { $0.topCandidates(1).first?.string }
-                completion(.success(lines.joined(separator: "\n")))
-            }
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            request.recognitionLanguages = recognitionLanguages
+    static func text(in cgImage: CGImage) async throws -> String {
+        try await lines(in: cgImage).map(\.text).joined(separator: "\n")
+    }
 
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                completion(.failure(error))
-            }
-        }
+    static func lines(in cgImage: CGImage) async throws -> [OCRLine] {
+        try Task.checkCancellation()
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = recognitionLanguages
+        try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
+        try Task.checkCancellation()
+        return OCRLine.readingOrder((request.results ?? []).compactMap { observation in
+            guard let candidate = observation.topCandidates(1).first else { return nil }
+            return OCRLine(text: candidate.string, rect: observation.boundingBox)
+        })
     }
 }

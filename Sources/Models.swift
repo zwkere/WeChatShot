@@ -29,6 +29,7 @@ enum AnnotationTool: Int, CaseIterable {
     case brush
     case mosaic
     case text
+    case number
 
     var title: String {
         switch self {
@@ -37,6 +38,7 @@ enum AnnotationTool: Int, CaseIterable {
         case .arrow:     return "箭头"
         case .brush:     return "画笔"
         case .mosaic:    return "马赛克"
+        case .number:    return "自动编号 (N)"
         case .text:      return "文字"
         }
     }
@@ -48,6 +50,7 @@ enum AnnotationTool: Int, CaseIterable {
         case .arrow:     return "arrow.up.right"
         case .brush:     return "scribble"
         case .mosaic:    return "checkerboard.rectangle"
+        case .number:    return "1.circle"
         case .text:      return "textformat"
         }
     }
@@ -169,4 +172,73 @@ struct DetectedWindow {
     let title: String
     /// Frame in AppKit screen coordinates (bottom-left origin)
     let frame: NSRect
+}
+
+extension AnnotationItem {
+    var numberFont: NSFont { .monospacedDigitSystemFont(ofSize: size.fontSize, weight: .bold) }
+
+    mutating func fitNumber(in rect: NSRect) {
+        let radius = editBounds.width / 2
+        startPoint.x = min(max(startPoint.x, rect.minX + radius), rect.maxX - radius)
+        startPoint.y = min(max(startPoint.y, rect.minY + radius), rect.maxY - radius)
+    }
+
+    var editBounds: NSRect {
+        switch tool {
+        case .number:
+            let width = (text as NSString).size(withAttributes: [.font: numberFont]).width
+            let r = ceil(max(size.fontSize * 0.82, width / 2 + size.fontSize * 0.24))
+            return NSRect(x: startPoint.x - r, y: startPoint.y - r, width: r * 2, height: r * 2)
+        case .text:
+            let font = NSFont.systemFont(ofSize: size.fontSize, weight: .medium)
+            return NSRect(origin: startPoint, size: (text as NSString).size(withAttributes: [.font: font]))
+        case .brush, .mosaic:
+            guard let first = points.first else { return .zero }
+            var x0 = first.x, x1 = first.x, y0 = first.y, y1 = first.y
+            for p in points {
+                x0 = min(x0, p.x); x1 = max(x1, p.x)
+                y0 = min(y0, p.y); y1 = max(y1, p.y)
+            }
+            return NSRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        default: return boundingRect
+        }
+    }
+
+    func moved(by delta: NSPoint, within rect: NSRect) -> Self {
+        let box = editBounds
+        let dx = min(max(delta.x, min(0, rect.minX - box.minX)), max(0, rect.maxX - box.maxX))
+        let dy = min(max(delta.y, min(0, rect.minY - box.minY)), max(0, rect.maxY - box.maxY))
+        func shift(_ p: NSPoint) -> NSPoint { NSPoint(x: p.x + dx, y: p.y + dy) }
+        var copy = self
+        copy.startPoint = shift(startPoint)
+        copy.endPoint = shift(endPoint)
+        copy.points = points.map(shift)
+        return copy
+    }
+}
+
+/// 每个手势只保留一次快照。Swift 数组共享未改动的笔画数据。
+struct AnnotationHistory {
+    private var past: [[AnnotationItem]] = []
+    private var future: [[AnnotationItem]] = []
+    var canUndo: Bool { !past.isEmpty }
+    var canRedo: Bool { !future.isEmpty }
+
+    mutating func record(_ before: [AnnotationItem]) {
+        past.append(before)
+        if past.count > 80 { past.removeFirst() }
+        future.removeAll()
+    }
+
+    mutating func undo(_ current: [AnnotationItem]) -> [AnnotationItem] {
+        guard let previous = past.popLast() else { return current }
+        future.append(current)
+        return previous
+    }
+
+    mutating func redo(_ current: [AnnotationItem]) -> [AnnotationItem] {
+        guard let next = future.popLast() else { return current }
+        past.append(current)
+        return next
+    }
 }

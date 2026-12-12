@@ -8,6 +8,7 @@ final class OverlayPanel: NSPanel {
 final class ScreenshotCoordinator: ScreenshotCanvasDelegate {
     static let shared = ScreenshotCoordinator()
 
+    private var scrolling: ScrollCapture?
     private var activeWindow: OverlayPanel?
     private(set) var isCapturing: Bool = false
 
@@ -31,31 +32,27 @@ final class ScreenshotCoordinator: ScreenshotCanvasDelegate {
         }
 
         // Detect all visible system windows BEFORE showing our overlay window
-        let detectedWindows = ScreenCaptureManager.shared.detectOnScreenWindows(for: screen)
+        let detectedWindows = AppSettings.windowSnappingEnabled ? ScreenCaptureManager.shared.detectOnScreenWindows(for: screen) : []
 
         // Capture full screen image
         ScreenCaptureManager.shared.captureScreen(screen) { [weak self] nsImage, cgImage in
             guard let self = self, let nsImage = nsImage else {
                 self?.isCapturing = false
+                let alert = NSAlert()
+                alert.messageText = "未能捕获屏幕"
+                alert.informativeText = "请检查屏幕录制权限，然后重试。"
+                alert.addButton(withTitle: "打开系统设置")
+                alert.addButton(withTitle: "取消")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    ScreenCaptureManager.shared.openScreenRecordingSettings()
+                }
                 return
-            }
-
-            let mosaicImg: NSImage?
-            if let cgImage = cgImage {
-                mosaicImg = ScreenCaptureManager.shared.createMosaicImage(
-                    from: cgImage,
-                    screenSize: screen.frame.size,
-                    pixelScale: 18.0 * screen.backingScaleFactor
-                )
-            } else {
-                mosaicImg = nil
             }
 
             self.presentOverlayWindow(
                 on: screen,
                 screenImage: nsImage,
                 screenCGImage: cgImage,
-                mosaicImage: mosaicImg,
                 detectedWindows: detectedWindows
             )
         }
@@ -65,7 +62,6 @@ final class ScreenshotCoordinator: ScreenshotCanvasDelegate {
         on screen: NSScreen,
         screenImage: NSImage,
         screenCGImage: CGImage?,
-        mosaicImage: NSImage?,
         detectedWindows: [DetectedWindow]
     ) {
         let panel = OverlayPanel(
@@ -90,7 +86,6 @@ final class ScreenshotCoordinator: ScreenshotCanvasDelegate {
             frame: canvasFrame,
             screenImage: screenImage,
             screenCGImage: screenCGImage,
-            mosaicImage: mosaicImage,
             detectedWindows: detectedWindows
         )
         canvasView.delegate = self
@@ -114,16 +109,32 @@ final class ScreenshotCoordinator: ScreenshotCanvasDelegate {
     }
 
     // MARK: - ScreenshotCanvasDelegate
+    func canvasDidRequestScroll(_ rect: NSRect, on screen: NSScreen) {
+        closeOverlay()
+        isCapturing = true
+        let panel = MainWindowController.shared
+        let wasVisible = panel.window?.isVisible == true
+        panel.window?.orderOut(nil)
+        scrolling = ScrollCapture(rect: rect, screen: screen) { [weak self] image in
+            self?.scrolling = nil
+            self?.isCapturing = false
+            if let image { self?.onScreenshotCompleted?(image) }
+            if image != nil || wasVisible {
+                panel.showWindow(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                panel.window?.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
     func canvasDidCancel() {
         closeOverlay()
     }
 
     func canvasDidFinishWithImage(_ image: NSImage, selectionRectInScreen: NSRect) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects([image])
-        NSSound(named: "Tink")?.play()
         closeOverlay()
+        guard copyImage(image) else { onScreenshotCompleted?(image); return }
+        NSSound(named: "Tink")?.play()
 
         // 截图翻译模式：开启后完成截图自动弹出识别+翻译窗口（图片仍已复制到剪贴板）
         if AppSettings.autoTranslateEnabled {
@@ -132,25 +143,53 @@ final class ScreenshotCoordinator: ScreenshotCanvasDelegate {
         onScreenshotCompleted?(image)
     }
 
+    @discardableResult
+    func copyImage(_ image: NSImage) -> Bool {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        if pb.writeObjects([image]) { return true }
+        let alert = NSAlert()
+        alert.messageText = "复制失败，请重试"
+        alert.runModal()
+        return false
+    }
+
     func canvasDidRequestSave(_ image: NSImage) {
         closeOverlay()
+        onScreenshotCompleted?(image)
+        savePNG(image)
+    }
 
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.png]
+    static func encodePNG(_ image: NSImage) throws -> Data {
+        let bitmap = (image.representations.first as? NSBitmapImageRep)
+            ?? image.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }
+        guard let data = bitmap?.representation(using: .png, properties: [:]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return data
+    }
+
+    func savePNG(_ image: NSImage, prefix: String = "WeChatShot") {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
-        savePanel.nameFieldStringValue = "WeChatShot_\(formatter.string(from: Date())).png"
-        savePanel.level = .floating
-
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "\(prefix)_\(formatter.string(from: Date())).png"
+        panel.level = .modalPanel
         NSApp.activate(ignoringOtherApps: true)
-        if savePanel.runModal() == .OK, let url = savePanel.url {
-            if let tiff = image.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: tiff),
-               let pngData = rep.representation(using: .png, properties: [:]) {
-                try? pngData.write(to: url)
+        while panel.runModal() == .OK, let url = panel.url {
+            do {
+                try Self.encodePNG(image).write(to: url, options: .atomic)
+                return
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "截图保存失败"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "重新选择位置")
+                alert.addButton(withTitle: "取消")
+                if alert.runModal() != .alertFirstButtonReturn { return }
             }
         }
-        onScreenshotCompleted?(image)
     }
 
     func canvasDidRequestPin(_ image: NSImage, selectionRectInScreen: NSRect) {

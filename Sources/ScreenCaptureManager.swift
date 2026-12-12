@@ -4,7 +4,7 @@ import ScreenCaptureKit
 
 final class ScreenCaptureManager {
     static let shared = ScreenCaptureManager()
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private lazy var ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private init() {}
 
@@ -109,6 +109,9 @@ final class ScreenCaptureManager {
             return
         }
 
+        let frame = screen.frame
+        let scaleFactor = screen.backingScaleFactor
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? frame.height
         // Use ScreenCaptureKit first for high-performance Retina capture
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
             guard let self = self else { return }
@@ -120,40 +123,38 @@ final class ScreenCaptureManager {
                 let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
 
                 let config = SCStreamConfiguration()
-                let scaleFactor = screen.backingScaleFactor
-                config.width = Int(screen.frame.width * scaleFactor)
-                config.height = Int(screen.frame.height * scaleFactor)
+                config.width = Int(frame.width * scaleFactor)
+                config.height = Int(frame.height * scaleFactor)
                 config.showsCursor = false
                 config.capturesAudio = false
 
                 SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { cgImage, scError in
                     if let cgImage = cgImage {
-                        let nsImage = NSImage(cgImage: cgImage, size: screen.frame.size)
+                        let nsImage = NSImage(cgImage: cgImage, size: frame.size)
                         DispatchQueue.main.async {
                             completion(nsImage, cgImage)
                         }
                     } else {
-                        self.captureViaScreencaptureCLI(screen: screen, completion: completion)
+                        self.captureViaScreencaptureCLI(frame: frame, primaryHeight: primaryHeight, completion: completion)
                     }
                 }
             } else {
-                self.captureViaScreencaptureCLI(screen: screen, completion: completion)
+                self.captureViaScreencaptureCLI(frame: frame, primaryHeight: primaryHeight, completion: completion)
             }
         }
     }
 
     /// Fallback capture using /usr/sbin/screencapture -x (silent)
-    private func captureViaScreencaptureCLI(screen: NSScreen, completion: @escaping (NSImage?, CGImage?) -> Void) {
+    private func captureViaScreencaptureCLI(frame: NSRect, primaryHeight: CGFloat, completion: @escaping (NSImage?, CGImage?) -> Void) {
         DispatchQueue.global(qos: .userInteractive).async {
             let tempPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("wechatshot_temp_\(UUID().uuidString).png")
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
             // -x: no sound, -R: rect
-            let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
-            let qX = Int(screen.frame.origin.x)
-            let qY = Int(primaryHeight - screen.frame.origin.y - screen.frame.height)
-            let qW = Int(screen.frame.width)
-            let qH = Int(screen.frame.height)
+            let qX = Int(frame.origin.x)
+            let qY = Int(primaryHeight - frame.origin.y - frame.height)
+            let qW = Int(frame.width)
+            let qH = Int(frame.height)
             process.arguments = ["-x", "-R\(qX),\(qY),\(qW),\(qH)", tempPath]
 
             do {
@@ -164,22 +165,18 @@ final class ScreenCaptureManager {
                    let bitmap = NSBitmapImageRep(data: data),
                    let cgImage = bitmap.cgImage {
                     try? FileManager.default.removeItem(atPath: tempPath)
-                    let nsImage = NSImage(cgImage: cgImage, size: screen.frame.size)
+                    let nsImage = NSImage(cgImage: cgImage, size: frame.size)
                     DispatchQueue.main.async {
                         completion(nsImage, cgImage)
                     }
                     return
                 }
             } catch {
-                // Ignore and fall through to synthetic canvas fallback
+                // Report failure to the coordinator below.
             }
             try? FileManager.default.removeItem(atPath: tempPath)
 
-            // If Screen Recording permission hasn't been granted yet, generate a helpful wallpaper canvas
-            let fallback = self.createFallbackCanvasImage(size: screen.frame.size, scale: screen.backingScaleFactor)
-            DispatchQueue.main.async {
-                completion(fallback.0, fallback.1)
-            }
+            DispatchQueue.main.async { completion(nil, nil) }
         }
     }
 
@@ -196,32 +193,5 @@ final class ScreenCaptureManager {
             return nil
         }
         return NSImage(cgImage: outCG, size: screenSize)
-    }
-
-    /// Creates a fallback preview canvas if macOS Screen Recording permission is not enabled yet
-    private func createFallbackCanvasImage(size: NSSize, scale: CGFloat) -> (NSImage, CGImage?) {
-        let image = NSImage(size: size)
-        image.lockFocus()
-        let gradient = NSGradient(colors: [
-            NSColor(srgbRed: 0.14, green: 0.18, blue: 0.24, alpha: 1.0),
-            NSColor(srgbRed: 0.09, green: 0.12, blue: 0.16, alpha: 1.0)
-        ])
-        gradient?.draw(in: NSRect(origin: .zero, size: size), angle: -45)
-
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 18, weight: .medium),
-            .foregroundColor: NSColor(calibratedWhite: 0.85, alpha: 0.9),
-            .paragraphStyle: paragraph
-        ]
-        let hint = "请在「系统设置 -> 隐私与安全性 -> 录屏与系统录音」中授权 WeChatShot\n授权后即可截取真实屏幕画面（当前为演示画布）"
-        let rect = NSRect(x: 0, y: size.height / 2 - 30, width: size.width, height: 60)
-        hint.draw(in: rect, withAttributes: attrs)
-        image.unlockFocus()
-
-        var proposedRect = NSRect(origin: .zero, size: size)
-        let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
-        return (image, cgImage)
     }
 }

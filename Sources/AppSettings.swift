@@ -40,3 +40,19 @@ enum AppSettings {
         ("深 (70%)", 0.70)
     ]
 }
+
+enum TranslationPolicy: String, CaseIterable {
+    case local, ask, automatic
+
+    static var current: Self {
+        Self(rawValue: UserDefaults.standard.string(forKey: "TranslationPolicy") ?? "") ?? .local
+    }
+
+    var title: String {
+        switch self {
+        case .local: "仅本地翻译"
+        case .ask: "联网前询问"
+        case .automatic: "自动选择（允许联网）"
+        }
+    }
+}

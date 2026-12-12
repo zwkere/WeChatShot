@@ -1,6 +1,7 @@
 import Cocoa
 
 protocol ScreenshotCanvasDelegate: AnyObject {
+    func canvasDidRequestScroll(_ rect: NSRect, on screen: NSScreen)
     func canvasDidCancel()
     func canvasDidFinishWithImage(_ image: NSImage, selectionRectInScreen: NSRect)
     func canvasDidRequestSave(_ image: NSImage)
@@ -14,7 +15,11 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
 
     private let screenImage: NSImage
     private let screenCGImage: CGImage?
-    private let mosaicImage: NSImage?
+    private lazy var mosaicImage: NSImage? = {
+        guard let cg = screenCGImage else { return nil }
+        return ScreenCaptureManager.shared.createMosaicImage(from: cg, screenSize: bounds.size,
+                                                             pixelScale: 18 * CGFloat(cg.width) / bounds.width)
+    }()
     private let detectedWindows: [DetectedWindow]
 
     // Selection State
@@ -29,12 +34,16 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         case creatingSelection(origin: NSPoint)
         case movingSelection(initialRect: NSRect, mouseOrigin: NSPoint)
         case resizingSelection(handle: ResizeHandle, initialRect: NSRect)
+        case draggingAnnotation(index: Int, origin: NSPoint, original: AnnotationItem)
         case drawingAnnotation
     }
     private var dragMode: DragMode = .none
 
     // Annotations
-    private var annotations: [AnnotationItem] = []
+    private(set) var annotations: [AnnotationItem] = []
+    private var history = AnnotationHistory()
+    private var selectedIndex: Int?
+    private var editingTextIndex: Int?
     private var currentAnnotation: AnnotationItem? = nil
 
     // Inline Text Input
@@ -55,12 +64,10 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         frame: NSRect,
         screenImage: NSImage,
         screenCGImage: CGImage?,
-        mosaicImage: NSImage?,
         detectedWindows: [DetectedWindow]
     ) {
         self.screenImage = screenImage
         self.screenCGImage = screenCGImage
-        self.mosaicImage = mosaicImage
         self.detectedWindows = detectedWindows
         super.init(frame: frame)
 
@@ -144,6 +151,7 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: selRect).addClip()
             drawAllAnnotations(in: selRect)
+            drawEditOutline()
             NSGraphicsContext.restoreGraphicsState()
 
             // 4. Draw Selection Border (WeChat Green #07C160)
@@ -168,14 +176,8 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
     }
 
     private func drawAllAnnotations(in clipRect: NSRect) {
-        var allItems = annotations
-        if let current = currentAnnotation {
-            allItems.append(current)
-        }
-
-        for item in allItems {
-            drawAnnotationItem(item)
-        }
+        for (i, item) in annotations.enumerated() where editingTextIndex != i { drawAnnotationItem(item) }
+        if let current = currentAnnotation { drawAnnotationItem(current) }
     }
 
     private func drawAnnotationItem(_ item: AnnotationItem) {
@@ -231,6 +233,22 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
             }
             NSGraphicsContext.restoreGraphicsState()
 
+        case .number:
+            let box = item.editBounds
+            let circle = NSBezierPath(ovalIn: box)
+            item.color.setFill()
+            circle.fill()
+            NSColor.white.withAlphaComponent(0.85).setStroke()
+            circle.lineWidth = 1
+            circle.stroke()
+            let rgb = item.color.usingColorSpace(NSColorSpace(cgColorSpace: CGColorSpace(name: CGColorSpace.linearSRGB)!)!) ?? .black
+            let luminance = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: item.numberFont, .foregroundColor: luminance > 0.18 ? NSColor.black : NSColor.white
+            ]
+            let label = item.text as NSString
+            let size = label.size(withAttributes: attrs)
+            label.draw(at: NSPoint(x: box.midX - size.width / 2, y: box.midY - size.height / 2), withAttributes: attrs)
         case .text:
             guard !item.text.isEmpty else { return }
             let attrs: [NSAttributedString.Key: Any] = [
@@ -357,12 +375,13 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         }
     }
 
+    private var scrollHint: String?
+
     private func drawDimensionsBadge(for rect: NSRect) {
-        let w = Int(round(rect.width))
-        let h = Int(round(rect.height))
-        var text = "\(w) × \(h)"
+        let (w, h) = exportDimensions(for: rect)
+        var text = scrollHint ?? "\(w) × \(h) px"
         if !isSelectionLocked, let hw = hoveredWindow, !hw.ownerName.isEmpty && hw.ownerName != "Screen" {
-            text = "\(hw.ownerName)  \(w) × \(h)"
+            text = "\(hw.ownerName)  \(w) × \(h) px"
         }
 
         let attrs: [NSAttributedString.Key: Any] = [
@@ -430,8 +449,8 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         // Crop around cursor in CGImage pixel coordinates (top-left origin)
         let scaleX = CGFloat(cgImg.width) / bounds.width
         let scaleY = CGFloat(cgImg.height) / bounds.height
-        let pixelX = Int(round(pt.x * scaleX))
-        let pixelY = Int(round((bounds.height - pt.y) * scaleY))
+        let pixelX = min(cgImg.width - 1, max(0, Int(pt.x * scaleX)))
+        let pixelY = min(cgImg.height - 1, max(0, Int((bounds.height - pt.y) * scaleY)))
 
         let sampleW = 22
         let sampleH = 16
@@ -524,11 +543,13 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         }
 
         toolbarView.isHidden = false
-        toolbarView.canUndo = !annotations.isEmpty
+        scrollHint = nil
+        toolbarView.canUndo = history.canUndo
+        toolbarView.canRedo = history.canRedo
 
-        let tbW = WeChatToolbarContainerView.totalWidth
+        let tbW = min(WeChatToolbarContainerView.totalWidth, bounds.width - 16)
         let tbH = WeChatToolbarContainerView.totalHeight
-        let mainH = WeChatToolbarContainerView.mainBarHeight
+
 
         // Default: align right edge with selection right edge, place below selection
         var tx = selectionRect.maxX - tbW
@@ -546,16 +567,15 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
             // Place above selection
             toolbarView.styleBarAbove = true
             ty = selectionRect.maxY + 6.0
+        } else if max(selectionRect.minX, bounds.maxX - selectionRect.maxX) >= tbW + 16 {
+            toolbarView.styleBarAbove = true
+            tx = selectionRect.minX >= tbW + 16 ? selectionRect.minX - tbW - 8 : selectionRect.maxX + 8
+            ty = min(max(8, selectionRect.minY), bounds.maxY - tbH - 8)
         } else {
             // Selection fills almost the entire height: place inside bottom-right of selection
             toolbarView.styleBarAbove = true
             ty = max(8.0, selectionRect.minY + 8.0)
             tx = max(8.0, min(selectionRect.maxX - tbW - 8.0, bounds.width - tbW - 8.0))
-        }
-
-        // Prevent overlap with top-left dimension badge when placed above
-        if toolbarView.styleBarAbove && abs(ty - selectionRect.maxY) < mainH {
-            ty = selectionRect.maxY + 6.0
         }
 
         toolbarView.frame = NSRect(x: round(tx), y: round(ty), width: tbW, height: tbH)
@@ -569,10 +589,11 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
     }
 
     override func mouseMoved(with event: NSEvent) {
+        let previous = mouseLocation
         let pt = convert(event.locationInWindow, from: nil)
         mouseLocation = pt
 
-        if !toolbarView.isHidden && toolbarView.frame.contains(pt) {
+        if toolbarView.covers(pt) {
             NSCursor.arrow.set()
             return
         }
@@ -585,7 +606,14 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
                 hoveredWindow = nil
             }
             NSCursor.crosshair.set()
-            needsDisplay = true
+            if AppSettings.windowSnappingEnabled || isCreatingOrResizing {
+                needsDisplay = true
+            } else {
+                // 自由框选前，仅更新放大镜离开和进入的区域。
+                for point in [previous, pt] {
+                    setNeedsDisplay(NSRect(x: point.x - 250, y: point.y - 200, width: 500, height: 400))
+                }
+            }
         } else {
             updateCursorForLockedSelection(at: pt)
         }
@@ -601,7 +629,7 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
                 } else {
                     NSCursor.crosshair.set()
                 }
-            } else if annotations.isEmpty {
+            } else if annotations.isEmpty || annotationIndex(at: pt) != nil {
                 NSCursor.openHand.set()
             } else {
                 NSCursor.arrow.set()
@@ -617,6 +645,7 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
             // Right-click resets selection back to window picking mode (just like WeChat)
             isSelectionLocked = false
             selectionRect = .zero
+            resetHistory()
             toolbarView.isHidden = true
             needsDisplay = true
         } else {
@@ -628,13 +657,27 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         let pt = convert(event.locationInWindow, from: nil)
         mouseLocation = pt
 
+        scrollHint = nil
         // Commit any open text field first
         if activeTextField != nil {
             commitActiveTextFieldIfNeeded()
             return
         }
 
-        // Double-click inside locked selection finishes & copies to clipboard!
+        if isSelectionLocked && toolbarView.selectedTool == nil && selectionRect.contains(pt),
+           hitTestResizeHandle(at: pt) == nil, let index = annotationIndex(at: pt) {
+            selectAnnotation(index)
+            let item = annotations[index]
+            if event.clickCount == 2 && item.tool == .text {
+                beginInlineTextInput(at: item.startPoint, editing: index)
+            } else {
+                dragMode = .draggingAnnotation(index: index, origin: pt, original: item)
+                NSCursor.closedHand.set()
+            }
+            return
+        }
+        if selectedIndex != nil { selectAnnotation(nil) }
+        // 双击选区空白处完成复制
         if event.clickCount == 2 && isSelectionLocked && selectionRect.contains(pt) && toolbarView.selectedTool == nil {
             toolbarDidClickDone()
             return
@@ -656,6 +699,19 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
                 if let tool = toolbarView.selectedTool {
                     if tool == .text {
                         beginInlineTextInput(at: pt)
+                    } else if tool == .number {
+                        let next = annotations.filter { $0.tool == .number }.count + 1
+                        var item = AnnotationItem(tool: .number, color: toolbarView.selectedColor,
+                                                  size: toolbarView.selectedSize, startPoint: pt, text: String(next))
+                        guard min(selectionRect.width, selectionRect.height) >= item.editBounds.width else {
+                            NSSound.beep()
+                            return
+                        }
+                        item.fitNumber(in: selectionRect)
+                        history.record(annotations)
+                        annotations.append(item)
+                        updateToolbarPosition()
+                        needsDisplay = true
                     } else {
                         dragMode = .drawingAnnotation
                         currentAnnotation = AnnotationItem(
@@ -673,6 +729,7 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
                     dragMode = .movingSelection(initialRect: selectionRect, mouseOrigin: pt)
                 }
             } else if annotations.isEmpty && toolbarView.selectedTool == nil {
+                resetHistory()
                 // Clicking outside when no annotations exist starts a new selection
                 isSelectionLocked = false
                 toolbarView.isHidden = true
@@ -715,6 +772,11 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
             selectionRect = resizedRect(from: initialRect, handle: handle, to: clampedPt)
             needsDisplay = true
 
+        case .draggingAnnotation(let index, let origin, let item):
+            let delta = NSPoint(x: clampedPt.x - origin.x, y: clampedPt.y - origin.y)
+            annotations[index] = item.moved(by: delta, within: selectionRect)
+            needsDisplay = true
+
         case .drawingAnnotation:
             guard var item = currentAnnotation else { break }
             let clippedToSelection = NSPoint(
@@ -726,7 +788,7 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
                 item.endPoint = clippedToSelection
             case .brush, .mosaic:
                 item.points.append(clippedToSelection)
-            case .text:
+            case .text, .number:
                 break
             }
             currentAnnotation = item
@@ -760,6 +822,16 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
             updateCursorForLockedSelection(at: pt)
             needsDisplay = true
 
+        case .draggingAnnotation(let index, _, let original):
+            if annotations[index].startPoint != original.startPoint {
+                var before = annotations
+                before[index] = original
+                history.record(before)
+            }
+            dragMode = .none
+            updateToolbarPosition()
+            updateCursorForLockedSelection(at: pt)
+
         case .drawingAnnotation:
             if let item = currentAnnotation {
                 var shouldCommit = false
@@ -770,10 +842,11 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
                     shouldCommit = hypot(item.endPoint.x - item.startPoint.x, item.endPoint.y - item.startPoint.y) > 5
                 case .brush, .mosaic:
                     shouldCommit = item.points.count >= 2
-                case .text:
+                case .text, .number:
                     break
                 }
                 if shouldCommit {
+                    history.record(annotations)
                     annotations.append(item)
                 }
             }
@@ -822,18 +895,95 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         return NSRect(x: normMinX, y: normMinY, width: w, height: h)
     }
 
+    // MARK: - 标注编辑
+
+    private func selectAnnotation(_ index: Int?) {
+        selectedIndex = index
+        toolbarView.editingTool = index.map { annotations[$0].tool }
+        if let index {
+            toolbarView.selectedColor = annotations[index].color
+            toolbarView.selectedSize = annotations[index].size
+        }
+        needsDisplay = true
+    }
+
+    private func annotationIndex(at point: NSPoint) -> Int? {
+        annotations.indices.reversed().first { index in
+            let item = annotations[index]
+            let path: CGPath
+            switch item.tool {
+            case .text, .number: return item.editBounds.insetBy(dx: -3, dy: -3).contains(point)
+            case .rectangle: path = CGPath(rect: item.boundingRect, transform: nil)
+            case .ellipse: path = CGPath(ellipseIn: item.boundingRect, transform: nil)
+            case .arrow:
+                let arrow = createWeChatArrowPath(from: item.startPoint, to: item.endPoint, size: item.size)
+                if arrow.contains(point) { return true }
+                path = bezierPathToCGPath(arrow)
+            case .brush, .mosaic: path = bezierPathToCGPath(createSmoothBrushPath(points: item.points))
+            }
+            let width = item.tool == .mosaic ? item.size.mosaicBrushWidth : item.size.lineWidth
+            return path.copy(strokingWithWidth: width + 10, lineCap: .round, lineJoin: .round, miterLimit: 10).contains(point)
+        }
+    }
+
+    private func drawEditOutline() {
+        guard let i = selectedIndex, activeTextField == nil else { return }
+        let item = annotations[i]
+        let inset = item.tool == .mosaic ? item.size.mosaicBrushWidth / 2 + 3 : 5
+        let path = NSBezierPath(rect: item.editBounds.insetBy(dx: -inset, dy: -inset))
+        NSColor.black.withAlphaComponent(0.6).setStroke()
+        path.lineWidth = 1.5
+        path.stroke()
+        NSColor.white.setStroke()
+        path.setLineDash([4, 3], count: 2, phase: 0)
+        path.stroke()
+    }
+
+    private func resetHistory() {
+        history = AnnotationHistory()
+        selectAnnotation(nil)
+    }
+
+    private func deleteSelection() {
+        guard let index = selectedIndex else { return }
+        history.record(annotations)
+        selectAnnotation(nil)
+        if annotations.remove(at: index).tool == .number {
+            var next = 1
+            for i in annotations.indices where annotations[i].tool == .number {
+                annotations[i].text = String(next)
+                next += 1
+            }
+        }
+        updateToolbarPosition()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, event.modifierFlags.contains(.command),
+           ["z", "s", "c"].contains(event.charactersIgnoringModifiers?.lowercased() ?? "") {
+            keyDown(with: event)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     // MARK: - Inline Text Tool
-    private func beginInlineTextInput(at pt: NSPoint) {
+    private func beginInlineTextInput(at pt: NSPoint, editing index: Int? = nil) {
         commitActiveTextFieldIfNeeded()
 
         let fontSize = toolbarView.selectedSize.fontSize
         let tfHeight = fontSize + 14.0
-        let tfWidth = max(140.0, min(320.0, selectionRect.maxX - pt.x - 6.0))
-        let tfOriginY = max(selectionRect.minY, pt.y - tfHeight / 2.0)
+        let tfWidth = min(320, max(100, selectionRect.maxX - pt.x))
+        let tfOriginY = min(bounds.maxY - tfHeight, max(selectionRect.minY, pt.y - tfHeight / 2.0))
 
         activeTextPosition = NSPoint(x: pt.x + 4.0, y: tfOriginY + 4.0)
 
-        let tf = NSTextField(frame: NSRect(x: pt.x, y: tfOriginY, width: tfWidth, height: tfHeight))
+        let tf = NSTextField(frame: NSRect(x: min(pt.x, bounds.maxX - tfWidth), y: tfOriginY, width: tfWidth, height: tfHeight))
+        editingTextIndex = index
+        if let index {
+            activeTextPosition = pt
+            tf.stringValue = annotations[index].text
+        }
         tf.isBordered = false
         tf.drawsBackground = true
         tf.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.25)
@@ -852,20 +1002,24 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         activeTextField = tf
     }
 
-    private func commitActiveTextFieldIfNeeded() {
+    private func commitActiveTextFieldIfNeeded(cancel: Bool = false) {
         guard let tf = activeTextField else { return }
         let str = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !str.isEmpty {
-            let item = AnnotationItem(
-                tool: .text,
-                color: tf.textColor ?? toolbarView.selectedColor,
-                size: toolbarView.selectedSize,
-                startPoint: activeTextPosition,
-                text: str
-            )
-            annotations.append(item)
-            toolbarView.canUndo = true
+        if !cancel && !str.isEmpty {
+            history.record(annotations)
+            if let index = editingTextIndex {
+                annotations[index].text = str
+                annotations[index].color = tf.textColor ?? toolbarView.selectedColor
+                annotations[index].size = toolbarView.selectedSize
+            } else {
+                annotations.append(AnnotationItem(
+                    tool: .text, color: tf.textColor ?? toolbarView.selectedColor,
+                    size: toolbarView.selectedSize, startPoint: activeTextPosition, text: str
+                ))
+            }
         }
+        editingTextIndex = nil
+        updateToolbarPosition()
         tf.removeFromSuperview()
         activeTextField = nil
         window?.makeFirstResponder(self)
@@ -874,7 +1028,7 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(insertNewline(_:)) || commandSelector == #selector(cancelOperation(_:)) {
-            commitActiveTextFieldIfNeeded()
+            commitActiveTextFieldIfNeeded(cancel: commandSelector == #selector(cancelOperation(_:)))
             return true
         }
         return false
@@ -882,6 +1036,33 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
 
     // MARK: - Keyboard Shortcuts
     override func keyDown(with event: NSEvent) {
+        guard case .none = dragMode else {
+            if event.keyCode == 53 { delegate?.canvasDidCancel() }
+            return
+        }
+        if isSelectionLocked, activeTextField == nil,
+           event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "n":
+                toolbarView.selectedTool = .number
+                toolbarDidSelectTool(.number)
+                return
+            case "l":
+                toolbarDidClickScroll()
+                return
+            default: break
+            }
+        }
+        if activeTextField == nil && (event.keyCode == 51 || event.keyCode == 117) {
+            deleteSelection()
+            return
+        }
+        if activeTextField == nil, event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+           event.charactersIgnoringModifiers?.lowercased() == "v" {
+            toolbarView.selectedTool = nil
+            toolbarDidSelectTool(nil)
+            return
+        }
         if event.keyCode == 53 { // ESC
             if activeTextField != nil {
                 activeTextField?.stringValue = ""
@@ -907,7 +1088,7 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         if event.modifierFlags.contains(.command) {
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
             if chars == "z" {
-                toolbarDidClickUndo()
+                if event.modifierFlags.contains(.shift) { toolbarDidClickRedo() } else { toolbarDidClickUndo() }
                 return
             } else if chars == "s" && isSelectionLocked {
                 toolbarDidClickSave()
@@ -922,14 +1103,17 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
     }
 
     // MARK: - Final High-DPI Image Rendering
+    func exportDimensions(for rect: NSRect) -> (Int, Int) {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        return (Int(round(rect.width * scale)), Int(round(rect.height * scale)))
+    }
+
     func renderSelectedImage() -> NSImage? {
         commitActiveTextFieldIfNeeded()
         let rect = activeDisplayRect
         guard rect.width >= 2 && rect.height >= 2 else { return nil }
 
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let pixelW = Int(round(rect.width * scale))
-        let pixelH = Int(round(rect.height * scale))
+        let (pixelW, pixelH) = exportDimensions(for: rect)
 
         guard let bitmapRep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
@@ -947,19 +1131,15 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
         }
         bitmapRep.size = rect.size
 
+        guard let ctx = NSGraphicsContext(bitmapImageRep: bitmapRep) else { return nil }
         NSGraphicsContext.saveGraphicsState()
-        if let ctx = NSGraphicsContext(bitmapImageRep: bitmapRep) {
-            NSGraphicsContext.current = ctx
-            ctx.imageInterpolation = .high
-
-            // Translate so selectionRect.origin maps to (0, 0)
-            let transform = NSAffineTransform()
-            transform.translateX(by: -rect.origin.x, yBy: -rect.origin.y)
-            transform.concat()
-
-            screenImage.draw(in: bounds)
-            drawAllAnnotations(in: rect)
-        }
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+        let transform = NSAffineTransform()
+        transform.translateX(by: -rect.origin.x, yBy: -rect.origin.y)
+        transform.concat()
+        screenImage.draw(in: bounds)
+        drawAllAnnotations(in: rect)
         NSGraphicsContext.restoreGraphicsState()
 
         let finalImage = NSImage(size: rect.size)
@@ -970,12 +1150,28 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
     // MARK: - WeChatToolbarDelegate
     func toolbarDidSelectTool(_ tool: AnnotationTool?) {
         commitActiveTextFieldIfNeeded()
-        needsDisplay = true
+        selectAnnotation(nil)
+        if tool == .mosaic && mosaicImage == nil {
+            toolbarView.selectedTool = nil
+            NSSound.beep()
+        }
+        window?.invalidateCursorRects(for: toolbarView)
     }
 
     func toolbarDidSelectSize(_ size: StrokeSize) {
         if let tf = activeTextField {
             tf.font = NSFont.systemFont(ofSize: size.fontSize, weight: .medium)
+            tf.frame.size.height = size.fontSize + 14
+        } else if let i = selectedIndex, annotations[i].size != size {
+            var updated = annotations[i]
+            updated.size = size
+            if updated.tool == .number {
+                guard min(selectionRect.width, selectionRect.height) >= updated.editBounds.width else { return }
+                updated.fitNumber(in: selectionRect)
+            }
+            history.record(annotations)
+            annotations[i] = updated
+            updateToolbarPosition()
         }
         needsDisplay = true
     }
@@ -983,15 +1179,38 @@ final class ScreenshotCanvasView: NSView, WeChatToolbarDelegate, NSTextFieldDele
     func toolbarDidSelectColor(_ color: NSColor) {
         if let tf = activeTextField {
             tf.textColor = color
+        } else if let i = selectedIndex, annotations[i].color != color {
+            history.record(annotations)
+            annotations[i].color = color
+            updateToolbarPosition()
         }
         needsDisplay = true
     }
 
     func toolbarDidClickUndo() {
         commitActiveTextFieldIfNeeded()
-        guard !annotations.isEmpty else { return }
-        annotations.removeLast()
-        toolbarView.canUndo = !annotations.isEmpty
+        selectAnnotation(nil)
+        annotations = history.undo(annotations)
+        updateToolbarPosition()
+    }
+
+    func toolbarDidClickRedo() {
+        commitActiveTextFieldIfNeeded()
+        selectAnnotation(nil)
+        annotations = history.redo(annotations)
+        updateToolbarPosition()
+    }
+
+    func toolbarDidClickScroll() {
+        commitActiveTextFieldIfNeeded()
+        guard let screen = window?.screen, isSelectionLocked else { return }
+        if !annotations.isEmpty {
+            scrollHint = "请先撤销标注，再开始长截图"
+        } else if selectionRect.width < 90 || selectionRect.height < 100 {
+            scrollHint = "长截图需要更大的选区（至少 90 × 100 点）"
+        } else {
+            delegate?.canvasDidRequestScroll(selectionRect.integral, on: screen)
+        }
         needsDisplay = true
     }
 

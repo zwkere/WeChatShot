@@ -6,6 +6,7 @@ import NaturalLanguage
 /// 翻译流程自定义错误（注意：系统 Translation 框架自带 TranslationError，故加 WS 前缀避免冲突）
 enum WSTranslationError: LocalizedError {
     /// 原图为空 / 没有可翻译内容
+    case offline(String)
     case emptyText
     /// 原文已是简体中文，无需翻译
     case alreadySimplifiedChinese
@@ -16,6 +17,7 @@ enum WSTranslationError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .offline(let reason): return reason
         case .emptyText:
             return "没有可翻译的文字内容"
         case .alreadySimplifiedChinese:
@@ -33,6 +35,8 @@ enum WSTranslationError: LocalizedError {
 /// 1) MyMemory 公开接口（需显式语言对，稳定性好）
 /// 2) Google 免费接口 client=gtx（隐式自动测源语言，作为第二道兜底，偶有反滥用拦截）
 enum OnlineTranslator {
+    private static let session = URLSession(configuration: .ephemeral)
+
     /// MyMemory 单次请求最大字符数（接口限制单请求 500 字节，中文占 3 字节，取小值稳妥）
     private static let myMemoryChunkMax = 150
     /// Google 接口单次请求最大字符数
@@ -93,7 +97,7 @@ enum OnlineTranslator {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15.0
 
-        URLSession.shared.dataTask(with: request) { data, _, error in
+        session.dataTask(with: request) { data, _, error in
             if let error = error {
                 DispatchQueue.main.async { completion(.failure(WSTranslationError.network(error.localizedDescription))) }
                 return
@@ -144,7 +148,7 @@ enum OnlineTranslator {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15.0
 
-        URLSession.shared.dataTask(with: request) { data, _, error in
+        session.dataTask(with: request) { data, _, error in
             if let error = error {
                 DispatchQueue.main.async { completion(.failure(WSTranslationError.network(error.localizedDescription))) }
                 return
@@ -201,6 +205,10 @@ enum OnlineTranslator {
         fetcher: @escaping (String, @escaping (Result<String, Error>) -> Void) -> Void,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
+        guard TranslationPolicy.current != .local else {
+            completion(.failure(WSTranslationError.offline("已切换至仅本地翻译")))
+            return
+        }
         guard chunks.indices.contains(index) else {
             DispatchQueue.main.async { completion(.success(results.joined(separator: "\n"))) }
             return
@@ -216,110 +224,58 @@ enum OnlineTranslator {
     }
 }
 
-// MARK: - Translation Service (Hybrid Engine)
-/// 截图翻译服务：固定译为简体中文。
-/// - 任何版本：先用本机 NLLanguageRecognizer 检测源语言；原文已是简体中文则直接提示无需翻译
-/// - macOS 26.4+：优先使用系统离线翻译引擎（TranslationSession，需系统已安装对应语言包）
-/// - 其余情况 / 离线不可用：自动回退在线免费接口（MyMemory → Google）
+// 本地和联网分开处理。每次请求最多走一次联网回退，默认仅在本机翻译。
+@MainActor
 final class TranslationService {
     static let shared = TranslationService()
-
-    /// 翻译目标语言：简体中文
     static let targetLanguage = Locale.Language(identifier: "zh-Hans")
 
-    /// 最近一次翻译实际使用的引擎（"离线" / "在线"），供结果窗口展示
-    private(set) var lastEngineName: String = "在线"
-
-    typealias Completion = (Result<String, Error>) -> Void
-
-    /// 翻译文本为简体中文。completion 保证在主线程回调。
-    func translate(_ text: String, completion: @escaping Completion) {
+    func translate(_ text: String) async throws -> (text: String, engine: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            completion(.failure(WSTranslationError.emptyText))
-            return
-        }
-
-        // 1. 本机离线检测原文语言
+        guard !trimmed.isEmpty else { throw WSTranslationError.emptyText }
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(trimmed)
-        guard let dominant = recognizer.dominantLanguage else {
-            completion(.failure(WSTranslationError.undetectableLanguage))
-            return
-        }
-        let source = Locale.Language(identifier: dominant.rawValue)
+        guard let language = recognizer.dominantLanguage else { throw WSTranslationError.undetectableLanguage }
+        let source = Locale.Language(identifier: language.rawValue)
+        guard !source.isEquivalent(to: Self.targetLanguage) else { throw WSTranslationError.alreadySimplifiedChinese }
 
-        // 2. 原文已是简体中文，无需翻译（繁体除外，繁→简有意义）
-        if source.isEquivalent(to: Self.targetLanguage) {
-            completion(.failure(WSTranslationError.alreadySimplifiedChinese))
-            return
-        }
-
-        // 3. 按系统版本选择引擎
+        let policy = TranslationPolicy.current
+        var reason = "当前系统不支持本地翻译"
         if #available(macOS 26.4, *) {
-            translateOffline(trimmed, source: source) { [weak self] result in
-                guard let self = self else { return }
-                switch result {
-                case .success(let translated):
-                    completion(.success(translated))
-                case .failure(let error):
-                    let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                    self.translateOnline(trimmed, source: source, offlineSkipReason: reason, completion: completion)
+            let status = await LanguageAvailability().status(from: source, to: Self.targetLanguage)
+            try Task.checkCancellation()
+            if status == .installed {
+                do {
+                    let session = TranslationSession(installedSource: source, target: Self.targetLanguage)
+                    return (try await session.translate(trimmed).targetText, "本地")
+                } catch {
+                    reason = "本地翻译未成功"
                 }
-            }
-        } else {
-            translateOnline(trimmed, source: source, offlineSkipReason: nil, completion: completion)
-        }
-    }
-
-    // MARK: - Offline (macOS 26.4+, system Translation engine)
-
-    @available(macOS 26.4, *)
-    private func translateOffline(_ text: String, source: Locale.Language, completion: @escaping Completion) {
-        let availability = LanguageAvailability()
-        Task {
-            // 检查「源语言 -> 简体中文」离线翻译包是否已安装；未安装直接回退在线，避免弹窗打断
-            let status = await availability.status(from: source, to: Self.targetLanguage)
-            guard status == .installed else {
-                let reason = status == .unsupported ? "系统不支持该语言的离线翻译" : "系统尚未下载该语言的离线翻译包"
-                self.translateOnline(text, source: source, offlineSkipReason: reason, completion: completion)
-                return
-            }
-
-            do {
-                let session = TranslationSession(installedSource: source, target: Self.targetLanguage)
-                let response = try await session.translate(text)
-                self.lastEngineName = "离线"
-                DispatchQueue.main.async { completion(.success(response.targetText)) }
-            } catch {
-                self.translateOnline(text, source: source, offlineSkipReason: "离线翻译出错（\(error.localizedDescription)）", completion: completion)
+            } else {
+                reason = status == .unsupported ? "本地翻译不支持此语言" : "请先在系统设置中下载对应的翻译语言包"
             }
         }
-    }
 
-    // MARK: - Online Fallback
-
-    /// 使用在线接口翻译；completion 保证主线程。若带 offlineSkipReason，失败时会把两个原因合并上报。
-    private func translateOnline(_ text: String, source: Locale.Language, offlineSkipReason: String?, completion: @escaping Completion) {
-        guard let sourceCode = OnlineTranslator.sourceCode(for: source) else {
-            let detail = offlineSkipReason ?? "该语言暂不支持"
-            completion(.failure(WSTranslationError.network("\(detail)，且其语言代码无法用于在线翻译")))
-            return
+        try Task.checkCancellation()
+        guard policy != .local, TranslationPolicy.current != .local else {
+            throw WSTranslationError.offline(reason + "。未联网。")
         }
-
-        OnlineTranslator.translate(text, sourceCode: sourceCode) { [weak self] result in
-            switch result {
-            case .success(let translated):
-                self?.lastEngineName = "在线"
-                completion(.success(translated))
-            case .failure(let error):
-                let detail = (error as? WSTranslationError)?.errorDescription ?? error.localizedDescription
-                if let reason = offlineSkipReason {
-                    completion(.failure(WSTranslationError.network("\(reason)，\n且\(detail)")))
-                } else {
-                    completion(.failure(WSTranslationError.network(detail)))
-                }
+        guard let code = OnlineTranslator.sourceCode(for: source) else { throw WSTranslationError.undetectableLanguage }
+        if policy == .ask || TranslationPolicy.current == .ask {
+            let alert = NSAlert()
+            alert.messageText = "本次允许联网翻译吗？"
+            alert.informativeText = "\(reason)。将把识别出的 \(trimmed.count) 个字符发送给 MyMemory，失败时再发送给 Google。不会发送截图。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "仅允许本次")
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                throw WSTranslationError.offline("已取消联网翻译")
             }
         }
+        try Task.checkCancellation()
+        guard TranslationPolicy.current != .local else { throw WSTranslationError.offline("已切换至仅本地翻译") }
+        let translated: String = try await withCheckedThrowingContinuation { continuation in
+            OnlineTranslator.translate(trimmed, sourceCode: code) { continuation.resume(with: $0) }
+        }
+        return (translated, "在线")
     }
 }

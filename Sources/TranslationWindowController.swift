@@ -2,7 +2,7 @@ import Cocoa
 
 // MARK: - Screenshot Translation Result Window (只显示译文)
 /// 截图翻译流程：图片 → Vision OCR → （离线/在线）翻译 → 仅展示简体中文译文。
-final class TranslationWindowController: NSWindowController {
+final class TranslationWindowController: NSWindowController, NSWindowDelegate {
     static let shared = TranslationWindowController()
 
     private var imageView: NSImageView!
@@ -24,6 +24,7 @@ final class TranslationWindowController: NSWindowController {
         window.center()
 
         super.init(window: window)
+        window.delegate = self
         setupUI(in: window)
     }
 
@@ -80,55 +81,38 @@ final class TranslationWindowController: NSWindowController {
     }
 
     /// 统一入口：任意外部图片（截图 / 贴图 / 主面板最近截图）
+    private var pending: Task<Void, Never>?
+
+    func windowWillClose(_ notification: Notification) { pending?.cancel() }
+
     func translate(image: NSImage) {
+        pending?.cancel()
         imageView.image = image
         textView.string = ""
-        statusLabel.stringValue = "正在识别图中文字..."
+        copyButton.isEnabled = false
+        statusLabel.stringValue = "正在本地识别文字…"
         window?.center()
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
-
         guard let cgImage = OCREngine.cgImage(from: image) else {
             statusLabel.stringValue = "无法读取图像数据"
             return
         }
-
-        OCREngine.recognizeText(in: cgImage) { [weak self] result in
-            DispatchQueue.main.async {
-                switch result {
-                case .success(let ocrText):
-                    self?.translate(text: ocrText)
-                case .failure(let error):
-                    self?.statusLabel.stringValue = "OCR 识别失败：\(error.localizedDescription)"
-                }
-            }
-        }
-    }
-
-    private func translate(text rawText: String) {
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            textView.string = ""
-            copyButton.isEnabled = false
-            statusLabel.stringValue = "未在所选区域内检测到可翻译的文字"
-            return
-        }
-
-        statusLabel.stringValue = "正在翻译为简体中文..."
-        TranslationService.shared.translate(trimmed) { [weak self] result in
-            guard let self = self else { return }
-            switch result {
-            case .success(let translated):
-                self.textView.string = translated
-                self.copyButton.isEnabled = true
-                let engine = TranslationService.shared.lastEngineName
-                self.statusLabel.stringValue = "翻译完成（\(engine)引擎）：共 \(translated.count) 字"
-            case .failure(let error):
-                self.textView.string = ""
-                self.copyButton.isEnabled = false
-                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                self.statusLabel.stringValue = message
+        pending = Task { @MainActor in
+            do {
+                let text = try await OCREngine.text(in: cgImage)
+                try Task.checkCancellation()
+                statusLabel.stringValue = "正在翻译为简体中文…"
+                let result = try await TranslationService.shared.translate(text)
+                try Task.checkCancellation()
+                textView.string = result.text
+                copyButton.isEnabled = true
+                statusLabel.stringValue = "\(result.engine)翻译完成，共 \(result.text.count) 字"
+            } catch {
+                guard !Task.isCancelled else { return }
+                statusLabel.stringValue = "翻译未完成"
+                textView.string = error.localizedDescription
             }
         }
     }

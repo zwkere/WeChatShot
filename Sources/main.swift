@@ -169,6 +169,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "关于 WeChatShot", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
+        let preferences = appMenu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        preferences.target = self
         appMenuShotItem = NSMenuItem(
             title: "开始截图",
             action: #selector(triggerScreenshot),
@@ -233,15 +235,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleFreeSelect() {
         AppSettings.windowSnappingEnabled.toggle()
         freeSelectMenuItem?.state = AppSettings.windowSnappingEnabled ? .off : .on
-        MainWindowController.shared.refreshWindowSnapState()
+    }
+
+    @objc private func openSettings() {
+        openControlPanel()
+        MainWindowController.shared.settingsOpen = true
     }
 
     @objc private func openControlPanel() {
+        MainWindowController.shared.settingsChanged = { [weak self] in
+            self?.freeSelectMenuItem.state = AppSettings.windowSnappingEnabled ? .off : .on
+            self?.translateModeMenuItem.state = AppSettings.autoTranslateEnabled ? .on : .off
+        }
         MainWindowController.shared.refreshPermissionStatus()
         MainWindowController.shared.refreshLaunchAtLoginState()
         MainWindowController.shared.refreshShortcutSelection()
-        MainWindowController.shared.refreshWindowSnapState()
-        MainWindowController.shared.refreshMaskLevelState()
         MainWindowController.shared.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         MainWindowController.shared.window?.makeKeyAndOrderFront(nil)

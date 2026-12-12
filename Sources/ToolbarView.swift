@@ -4,7 +4,9 @@ protocol WeChatToolbarDelegate: AnyObject {
     func toolbarDidSelectTool(_ tool: AnnotationTool?)
     func toolbarDidSelectSize(_ size: StrokeSize)
     func toolbarDidSelectColor(_ color: NSColor)
+    func toolbarDidClickRedo()
     func toolbarDidClickUndo()
+    func toolbarDidClickScroll()
     func toolbarDidClickOCR()
     func toolbarDidClickTranslate()
     func toolbarDidClickPin()
@@ -19,19 +21,24 @@ final class WeChatToolbarContainerView: NSView {
 
     var selectedTool: AnnotationTool? {
         didSet {
+            window?.invalidateCursorRects(for: self)
             needsLayout = true
             needsDisplay = true
         }
     }
 
-    var selectedSize: StrokeSize = .medium {
+    var editingTool: AnnotationTool? { didSet { window?.invalidateCursorRects(for: self); needsDisplay = true } }
+    private var styleTool: AnnotationTool? { editingTool ?? selectedTool }
+
+    var selectedSize: StrokeSize = StrokeSize(rawValue: UserDefaults.standard.object(forKey: "StrokeSize") as? Int ?? 1) ?? .medium {
         didSet { needsDisplay = true }
     }
 
-    var selectedColor: NSColor = WeChatTheme.palette[0].color {
+    var selectedColor: NSColor = WeChatTheme.palette[max(0, min(WeChatTheme.palette.count - 1, UserDefaults.standard.integer(forKey: "StrokeColor")))].color {
         didSet { needsDisplay = true }
     }
 
+    var canRedo = false { didSet { needsDisplay = true } }
     var canUndo: Bool = false {
         didSet { needsDisplay = true }
     }
@@ -41,25 +48,17 @@ final class WeChatToolbarContainerView: NSView {
         didSet { needsDisplay = true }
     }
 
-    private enum ActionButtonID: CaseIterable {
-        case tool(AnnotationTool)
-        case undo
-        case ocr
-        case translate
-        case pin
-        case save
-        case cancel
-        case done
-
-        static var allCases: [ActionButtonID] {
-            return AnnotationTool.allCases.map { .tool($0) } + [.undo, .ocr, .translate, .pin, .save, .cancel, .done]
-        }
+    private enum ActionButtonID {
+        case pointer, tool(AnnotationTool), undo, redo, scroll, ocr, translate, pin, save, cancel, done
 
         var tooltip: String {
             switch self {
+            case .pointer: return "选择与移动标注 (V) · 双击文字修改 · Delete 删除"
+            case .redo: return "重做 (⇧⌘Z)"
             case .tool(let t): return t.title
             case .undo:        return "撤销 (⌘Z)"
-            case .ocr:         return "提取图中文字 (OCR)"
+            case .scroll:      return "滚动长截图 (L)"
+            case .ocr:         return "提取文字 · 图上选字复制"
             case .translate:   return "截图翻译 - 译为简体中文"
             case .pin:         return "在屏幕上贴图 (Pin)"
             case .save:        return "保存截图 (⌘S)"
@@ -70,8 +69,11 @@ final class WeChatToolbarContainerView: NSView {
 
         var symbolName: String {
             switch self {
+            case .pointer: return "cursorarrow"
+            case .redo: return "arrow.uturn.forward"
             case .tool(let t): return t.symbolName
             case .undo:        return "arrow.uturn.backward"
+            case .scroll:      return "arrow.up.and.down.square"
             case .ocr:         return "text.viewfinder"
             case .translate:   return "character.bubble"
             case .pin:         return "pin"
@@ -95,11 +97,12 @@ final class WeChatToolbarContainerView: NSView {
     private var sizeRects: [(size: StrokeSize, rect: NSRect)] = []
     private var colorRects: [(color: NSColor, rect: NSRect)] = []
 
-    static let mainBarHeight: CGFloat = 38.0
+    private var styleBarRect = NSRect.zero
+    static let mainBarHeight: CGFloat = 42.0
     static let styleBarHeight: CGFloat = 36.0
     static let styleBarGap: CGFloat = 8.0
     static let totalHeight: CGFloat = mainBarHeight + styleBarGap + styleBarHeight
-    static let totalWidth: CGFloat = 480.0
+    static let totalWidth: CGFloat = 626.0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -122,21 +125,34 @@ final class WeChatToolbarContainerView: NSView {
     }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .arrow)
+        computeLayouts()
+        addCursorRect(mainBarRect, cursor: .arrow)
+        if !styleBarRect.isEmpty { addCursorRect(styleBarRect, cursor: .arrow) }
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         return true
     }
 
+    func covers(_ pointInParent: NSPoint) -> Bool {
+        guard !isHidden, frame.contains(pointInParent) else { return false }
+        computeLayouts()
+        let local = convert(pointInParent, from: superview)
+        return mainBarRect.contains(local) || styleBarRect.contains(local)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        covers(point) ? self : nil
+    }
+
     private var mainBarRect: NSRect {
         if styleBarAbove {
-            return NSRect(x: 0, y: 0, width: Self.totalWidth, height: Self.mainBarHeight)
+            return NSRect(x: 0, y: 0, width: bounds.width, height: Self.mainBarHeight)
         } else {
             return NSRect(
                 x: 0,
                 y: bounds.height - Self.mainBarHeight,
-                width: Self.totalWidth,
+                width: bounds.width,
                 height: Self.mainBarHeight
             )
         }
@@ -150,11 +166,13 @@ final class WeChatToolbarContainerView: NSView {
 
         let barRect = mainBarRect
         var x: CGFloat = 8.0
-        let btnW: CGFloat = 32.0
+        let btnW = floor((bounds.width - 114) / 16)
         let btnH: CGFloat = 30.0
         let btnY = barRect.minY + (barRect.height - btnH) / 2.0
 
-        // 1. 6 Annotation Tools
+        buttonLayouts.append(ButtonLayout(id: .pointer, rect: NSRect(x: x, y: btnY, width: btnW, height: btnH)))
+        x += btnW + 2
+        // 1. Annotation Tools
         for tool in AnnotationTool.allCases {
             let r = NSRect(x: x, y: btnY, width: btnW, height: btnH)
             buttonLayouts.append(ButtonLayout(id: .tool(tool), rect: r))
@@ -170,13 +188,15 @@ final class WeChatToolbarContainerView: NSView {
         buttonLayouts.append(ButtonLayout(id: .undo, rect: NSRect(x: x, y: btnY, width: btnW, height: btnH)))
         x += btnW + 2.0
 
+        buttonLayouts.append(ButtonLayout(id: .redo, rect: NSRect(x: x, y: btnY, width: btnW, height: btnH)))
+        x += btnW + 2
         // Divider 2
         x += 4.0
         dividerXs.append(x)
         x += 5.0
 
         // 3. OCR, Translate, Pin, Save
-        for id in [ActionButtonID.ocr, .translate, .pin, .save] {
+        for id in [ActionButtonID.scroll, .ocr, .translate, .pin, .save] {
             buttonLayouts.append(ButtonLayout(id: id, rect: NSRect(x: x, y: btnY, width: btnW, height: btnH)))
             x += btnW + 2.0
         }
@@ -192,7 +212,8 @@ final class WeChatToolbarContainerView: NSView {
         buttonLayouts.append(ButtonLayout(id: .done, rect: NSRect(x: x, y: btnY, width: 38.0, height: btnH)))
 
         // Secondary Style Bar Layout (if a tool is active)
-        guard let activeTool = selectedTool else { return }
+        styleBarRect = .zero
+        guard let activeTool = styleTool else { return }
 
         let styleW: CGFloat = activeTool.supportsColorSelection ? 276.0 : 104.0
         let activeToolRect = buttonLayouts.first(where: {
@@ -205,6 +226,7 @@ final class WeChatToolbarContainerView: NSView {
         let styleY: CGFloat = styleBarAbove ? (Self.mainBarHeight + Self.styleBarGap) : 0.0
         let styleRect = NSRect(x: styleX, y: styleY, width: styleW, height: Self.styleBarHeight)
 
+        styleBarRect = styleRect
         var sx = styleRect.minX + 10.0
         let sy = styleRect.minY + (styleRect.height - 24.0) / 2.0
 
@@ -249,6 +271,8 @@ final class WeChatToolbarContainerView: NSView {
             var isEnabled = true
 
             switch item.id {
+            case .pointer: isSelected = selectedTool == nil
+            case .redo: isEnabled = canRedo
             case .tool(let t):
                 isSelected = (selectedTool == t)
             case .undo:
@@ -257,17 +281,17 @@ final class WeChatToolbarContainerView: NSView {
                 break
             }
 
-            if isSelected {
+            if case .done = item.id {
+                let bg = NSBezierPath(roundedRect: item.rect, xRadius: 8, yRadius: 8)
+                WeChatTheme.green.withAlphaComponent(isHovered ? 1 : 0.85).setFill()
+                bg.fill()
+            } else if isSelected {
                 let bg = NSBezierPath(roundedRect: item.rect.insetBy(dx: 2, dy: 2), xRadius: 5, yRadius: 5)
                 NSColor(calibratedWhite: 1.0, alpha: 0.14).setFill()
                 bg.fill()
             } else if isHovered && isEnabled {
                 let bg = NSBezierPath(roundedRect: item.rect.insetBy(dx: 2, dy: 2), xRadius: 5, yRadius: 5)
-                if case .done = item.id {
-                    WeChatTheme.green.withAlphaComponent(0.22).setFill()
-                } else {
-                    NSColor(calibratedWhite: 1.0, alpha: 0.10).setFill()
-                }
+                NSColor(calibratedWhite: 1.0, alpha: 0.12).setFill()
                 bg.fill()
             }
 
@@ -278,7 +302,7 @@ final class WeChatToolbarContainerView: NSView {
             } else if isSelected {
                 iconColor = WeChatTheme.green
             } else if case .done = item.id {
-                iconColor = WeChatTheme.green
+                iconColor = .white
             } else if case .cancel = item.id, isHovered {
                 iconColor = NSColor(srgbRed: 0.98, green: 0.35, blue: 0.35, alpha: 1.0)
             } else {
@@ -289,22 +313,17 @@ final class WeChatToolbarContainerView: NSView {
         }
 
         // Draw Secondary Style Bar if an annotation tool is selected
-        if let activeTool = selectedTool {
+        if let activeTool = styleTool {
             drawSecondaryStyleBar(for: activeTool)
         }
     }
 
     private func drawSecondaryStyleBar(for activeTool: AnnotationTool) {
-        let styleW: CGFloat = activeTool.supportsColorSelection ? 276.0 : 104.0
+        let styleRect = styleBarRect
         let activeToolRect = buttonLayouts.first(where: {
-            if case .tool(let t) = $0.id, t == activeTool { return true }
+            if case .tool(let t) = $0.id { return t == activeTool }
             return false
         })?.rect ?? .zero
-
-        let idealX = activeToolRect.midX - 36.0
-        let styleX = max(0, min(idealX, bounds.width - styleW))
-        let styleY: CGFloat = styleBarAbove ? (Self.mainBarHeight + Self.styleBarGap) : 0.0
-        let styleRect = NSRect(x: styleX, y: styleY, width: styleW, height: Self.styleBarHeight)
 
         // Draw pointer triangle connecting main bar and style bar
         let arrowX = max(styleRect.minX + 14.0, min(activeToolRect.midX, styleRect.maxX - 14.0))
@@ -384,12 +403,12 @@ final class WeChatToolbarContainerView: NSView {
         shadow.shadowBlurRadius = 6
         shadow.set()
 
-        let bgPath = NSBezierPath(roundedRect: rect, xRadius: 6.0, yRadius: 6.0)
+        let bgPath = NSBezierPath(roundedRect: rect, xRadius: 11.0, yRadius: 11.0)
         WeChatTheme.toolbarBg.setFill()
         bgPath.fill()
         NSGraphicsContext.restoreGraphicsState()
 
-        let borderPath = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 6.0, yRadius: 6.0)
+        let borderPath = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 11.0, yRadius: 11.0)
         NSColor(calibratedWhite: 1.0, alpha: 0.14).setStroke()
         borderPath.lineWidth = 1.0
         borderPath.stroke()
@@ -459,6 +478,7 @@ final class WeChatToolbarContainerView: NSView {
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
 
+        computeLayouts()
         // 1. Check main toolbar buttons
         for item in buttonLayouts {
             if item.rect.contains(pt) {
@@ -470,6 +490,7 @@ final class WeChatToolbarContainerView: NSView {
         // 2. Check stroke size dots
         for (size, rect) in sizeRects {
             if rect.contains(pt) {
+                UserDefaults.standard.set(size.rawValue, forKey: "StrokeSize")
                 selectedSize = size
                 delegate?.toolbarDidSelectSize(size)
                 return
@@ -479,6 +500,9 @@ final class WeChatToolbarContainerView: NSView {
         // 3. Check color swatches
         for (color, rect) in colorRects {
             if rect.contains(pt) {
+                if let index = WeChatTheme.palette.firstIndex(where: { colorsAreEqual($0.color, color) }) {
+                    UserDefaults.standard.set(index, forKey: "StrokeColor")
+                }
                 selectedColor = color
                 delegate?.toolbarDidSelectColor(color)
                 return
@@ -488,6 +512,11 @@ final class WeChatToolbarContainerView: NSView {
 
     private func handleButtonClick(_ id: ActionButtonID) {
         switch id {
+        case .pointer:
+            selectedTool = nil
+            delegate?.toolbarDidSelectTool(nil)
+        case .redo:
+            if canRedo { delegate?.toolbarDidClickRedo() }
         case .tool(let t):
             if selectedTool == t {
                 selectedTool = nil
@@ -499,6 +528,8 @@ final class WeChatToolbarContainerView: NSView {
             if canUndo {
                 delegate?.toolbarDidClickUndo()
             }
+        case .scroll:
+            delegate?.toolbarDidClickScroll()
         case .ocr:
             delegate?.toolbarDidClickOCR()
         case .translate:

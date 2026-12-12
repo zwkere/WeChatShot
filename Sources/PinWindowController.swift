@@ -96,26 +96,11 @@ final class PinWindowController: NSWindowController {
     }
 
     func copyImage() {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects([sourceImage])
+        ScreenshotCoordinator.shared.copyImage(sourceImage)
     }
 
     func saveImage() {
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.png]
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd_HHmmss"
-        savePanel.nameFieldStringValue = "WeChatShot_Pin_\(formatter.string(from: Date())).png"
-        savePanel.level = .modalPanel
-
-        if savePanel.runModal() == .OK, let url = savePanel.url {
-            if let tiff = sourceImage.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: tiff),
-               let pngData = rep.representation(using: .png, properties: [:]) {
-                try? pngData.write(to: url)
-            }
-        }
+        ScreenshotCoordinator.shared.savePNG(sourceImage, prefix: "WeChatShot_Pin")
     }
 
     func runOCR() {
